@@ -1,5 +1,5 @@
 // Networking/FastHash.cs
-// Ultra high-speed streaming 64-bit checksum engine (30+ GB/s per core)
+// Streaming 64-bit checksum. It finds accidental damage, not tampering.
 
 using System;
 using System.Buffers.Binary;
@@ -9,8 +9,8 @@ using System.Runtime.InteropServices;
 namespace LanDrop.Networking
 {
     /// <summary>
-    /// Ultra-fast 64-bit streaming hasher based on fast 64-bit mixing primes (WyHash/XXH principles).
-    /// Capable of hashing at over 30 GB/s on modern CPUs with zero memory allocations.
+    /// 64-bit streaming hasher based on fast 64-bit mixing primes (WyHash/XXH principles).
+    /// It reuses its buffer, so hashing does not allocate memory per chunk.
     /// </summary>
     public sealed class FastHasher
     {
