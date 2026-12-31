@@ -16,7 +16,25 @@ var checks = new (string Name, Func<Task> Run)[]
     ("only one incoming connection runs at a time", CheckConnectionLimit),
     ("accepted idle pauses can resume after the read timeout", CheckAcceptedIdlePause),
     ("announced payloads still time out", CheckPayloadTimeout),
-    ("stalled handshakes time out", CheckReadTimeout)
+    ("stalled handshakes time out", CheckReadTimeout),
+    ("a file larger than the accepted total is rejected", CheckTotalSizeLimit),
+    ("later files cannot exceed the accepted running total", CheckRunningTotalLimit),
+    ("files beyond the accepted count are rejected and reported", CheckFileCountLimit),
+    ("a transfer is refused when the disk is too full", CheckDiskSpaceAtStart),
+    ("a file is refused when the disk fills up later", CheckDiskSpacePerFile),
+    ("promised files that never arrive are reported", CheckMissingFiles),
+    ("fewer bytes than promised are reported", CheckMissingBytes),
+    ("a dropped connection is reported as incomplete", CheckDroppedConnection),
+    ("complete transfers report no error", CheckCompleteTransfer),
+    ("the sender passes a PIN and explains a missing one", CheckSenderPin),
+    ("repeated wrong PINs lock out the sender for a while", CheckPinLockout),
+    ("PIN comparison accepts only the exact PIN", CheckPinMatch),
+    ("sending uses the port the device advertises", CheckTargetPort),
+    ("saved port changes move the running listeners", CheckPortChange),
+    ("a port that cannot be opened keeps the old ports", CheckPortChangeFailure),
+    ("changing port does not cut off a running transfer", CheckPortChangeDuringTransfer),
+    ("received files are marked before they appear", CheckZoneMark),
+    ("path traversal stays inside the save folder", CheckPathTraversal)
 };
 foreach (var check in checks)
 {
@@ -232,33 +250,337 @@ static async Task CheckPayloadTimeout()
     AssertNoPartialFiles(fixture);
 }
 
+static async Task AssertError(ReceiverFixture fixture, string expected)
+{
+    var error = await fixture.Error.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(error.Contains(expected), $"Expected an error containing '{expected}' but got '{error}'.");
+}
+
+static async Task CheckTotalSizeLimit()
+{
+    using var fixture = new ReceiverFixture();
+    using var client = await Connect(fixture, 1, 10);
+    await client.GetStream().WriteJsonFrameAsync(MsgType.FileHeader, new FileHeaderMsg(0, "big.bin", 100_000));
+    var reply = await client.GetStream().ReadFrameAsync().WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(reply.MsgType == MsgType.Error, "Sender was not told that the file is too large.");
+    await AssertError(fixture, "more data than you accepted");
+    await fixture.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(!Directory.EnumerateFileSystemEntries(fixture.Directory).Any(), "Oversized file left something on disk.");
+}
+
+static async Task CheckRunningTotalLimit()
+{
+    using var fixture = new ReceiverFixture();
+    using var client = await Connect(fixture, 2, 10);
+    await SendFile(client.GetStream(), 0, "first.bin", new byte[6]);
+    await client.GetStream().WriteJsonFrameAsync(MsgType.FileHeader, new FileHeaderMsg(1, "second.bin", 5));
+    await AssertError(fixture, "more data than you accepted");
+    await fixture.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(!File.Exists(Path.Combine(fixture.Directory, "second.bin")), "File beyond the accepted total was saved.");
+    AssertNoPartialFiles(fixture);
+}
+
+static async Task CheckFileCountLimit()
+{
+    using var fixture = new ReceiverFixture();
+    using var client = await Connect(fixture, 1, 4);
+    await SendFile(client.GetStream(), 0, "first.bin", new byte[4]);
+    await client.GetStream().WriteJsonFrameAsync(MsgType.FileHeader, new FileHeaderMsg(1, "extra.bin", 0));
+    await AssertError(fixture, "more files than you accepted");
+    Assert(!File.Exists(Path.Combine(fixture.Directory, "extra.bin")), "Extra file was saved.");
+}
+
+static async Task CheckDiskSpaceAtStart()
+{
+    using var fixture = new ReceiverFixture(freeSpace: _ => 9);
+    using var client = new TcpClient();
+    await client.ConnectAsync(IPAddress.Loopback, fixture.Port);
+    await client.GetStream().WriteJsonFrameAsync(MsgType.Hello, new HelloMsg("test", "test", "2", 1, 10, false));
+    var reply = await client.GetStream().ReadFrameAsync();
+    var ack = FrameHelper.FromJson<HelloAckMsg>(reply.Payload);
+    Assert(!ack.Accepted && ack.Reason.Contains("disk space"), "Transfer was accepted without enough disk space.");
+    await AssertError(fixture, "disk space");
+}
+
+static async Task CheckDiskSpacePerFile()
+{
+    long free = 100;
+    using var fixture = new ReceiverFixture(freeSpace: _ => Interlocked.Read(ref free));
+    using var client = await Connect(fixture, 1, 10);
+    Interlocked.Exchange(ref free, 9);
+    await client.GetStream().WriteJsonFrameAsync(MsgType.FileHeader, new FileHeaderMsg(0, "a.bin", 10));
+    await AssertError(fixture, "disk space");
+    await fixture.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(!Directory.EnumerateFileSystemEntries(fixture.Directory).Any(), "Refused file left something on disk.");
+}
+
+static async Task CheckMissingFiles()
+{
+    using var fixture = new ReceiverFixture();
+    using var client = await Connect(fixture, 3, 10);
+    await client.GetStream().WriteFrameAsync(MsgType.SessionDone, null);
+    await AssertError(fixture, "Incomplete transfer: 0 of 3 file(s)");
+}
+
+static async Task CheckMissingBytes()
+{
+    using var fixture = new ReceiverFixture();
+    using var client = await Connect(fixture, 1, 10);
+    await SendFile(client.GetStream(), 0, "short.bin", new byte[4]);
+    await AssertError(fixture, "4 of 10 bytes");
+}
+
+static async Task CheckDroppedConnection()
+{
+    using var fixture = new ReceiverFixture();
+    using (var client = await Connect(fixture, 2, 10))
+        await SendFile(client.GetStream(), 0, "one.bin", new byte[4]);
+    await AssertError(fixture, "Incomplete transfer: 1 of 2 file(s)");
+    AssertNoPartialFiles(fixture);
+}
+
+static async Task SendWithApp(ReceiverFixture fixture, string? pin)
+{
+    string source = Path.GetTempFileName();
+    try
+    {
+        await File.WriteAllBytesAsync(source, new byte[5000]);
+        var entries = new List<FileEntry>
+        {
+            new() { FullPath = source, RelativePath = "sub/a.txt", SizeBytes = 5000 },
+            new() { FullPath = source, RelativePath = "b.txt", SizeBytes = 5000 }
+        };
+        await new FileSender(new AppSettings(), NullLogger<FileSender>.Instance)
+            .SendAsync("127.0.0.1", fixture.Port, entries, pin, _ => { }, CancellationToken.None);
+    }
+    finally { File.Delete(source); }
+}
+
+static async Task CheckCompleteTransfer()
+{
+    using var fixture = new ReceiverFixture();
+    await SendWithApp(fixture, null);
+    await fixture.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(!fixture.Error.Task.IsCompleted, "Complete transfer reported an error.");
+    Assert(File.Exists(Path.Combine(fixture.Directory, "sub", "a.txt")) &&
+           File.Exists(Path.Combine(fixture.Directory, "b.txt")), "Complete transfer lost a file.");
+}
+
+static async Task<string> SendExpectingRefusal(ReceiverFixture fixture, string? pin)
+{
+    try { await SendWithApp(fixture, pin); }
+    catch (InvalidOperationException ex)
+    {
+        // The receiver handles one connection at a time; let it finish this one.
+        await Task.Delay(100);
+        return ex.Message;
+    }
+    throw new InvalidOperationException("Transfer went through without the right PIN.");
+}
+
+static async Task CheckSenderPin()
+{
+    using var fixture = new ReceiverFixture(pin: "2468");
+    Assert((await SendExpectingRefusal(fixture, null)).Contains("asks for a PIN"), "Missing PIN was not explained.");
+    Assert((await SendExpectingRefusal(fixture, "1111")).Contains("Incorrect PIN"), "Wrong PIN was not explained.");
+    await SendWithApp(fixture, "2468");
+    await fixture.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(File.Exists(Path.Combine(fixture.Directory, "b.txt")), "Right PIN did not deliver the file.");
+}
+
+static async Task CheckPinLockout()
+{
+    var clock = new TestClock();
+    using var fixture = new ReceiverFixture(pin: "2468", clock: clock);
+    for (int i = 0; i < 2 * PinGuard.MaxWrongAttempts; i++)
+        await SendExpectingRefusal(fixture, null); // no PIN typed is not a guess
+    for (int i = 0; i < PinGuard.MaxWrongAttempts; i++)
+        Assert((await SendExpectingRefusal(fixture, "000" + i)).Contains("Incorrect PIN"), "Locked out too early.");
+    Assert((await SendExpectingRefusal(fixture, "2468")).Contains("Too many wrong PINs"),
+        "Repeated wrong PINs were not limited.");
+    clock.Now += PinGuard.LockoutPeriod;
+    await SendWithApp(fixture, "2468");
+}
+
+static Task CheckPinMatch()
+{
+    static bool Match(string pin) => PinGuard.Matches("2468", System.Text.Encoding.UTF8.GetBytes(pin));
+    Assert(Match("2468"), "Right PIN was refused.");
+    Assert(new[] { "", "246", "24680", "2469" }.All(p => !Match(p)), "Wrong PIN was accepted.");
+    return Task.CompletedTask;
+}
+
+static Task CheckTargetPort()
+{
+    var settings = new AppSettings { TransferPort = 50_000 };
+    Assert(PortSettings.TargetPort(new DeviceInfo { Port = 60_000 }, settings) == 60_000, "Peer port was ignored.");
+    Assert(PortSettings.TargetPort(new DeviceInfo { Port = 0 }, settings) == 50_000, "Invalid peer port was used.");
+    Assert(PortSettings.TargetPort(null, settings) == 50_000, "Typed address did not use the default port.");
+    return Task.CompletedTask;
+}
+
+static DeviceDiscovery StartDiscovery(ReceiverFixture fixture)
+{
+    fixture.Settings.DiscoveryPort = ReceiverFixture.FreeUdpPort();
+    var discovery = new DeviceDiscovery(fixture.Settings, NullLogger<DeviceDiscovery>.Instance);
+    discovery.Start();
+    return discovery;
+}
+
+static bool CanConnect(int port)
+{
+    try { using var client = new TcpClient("127.0.0.1", port); return true; }
+    catch (SocketException) { return false; }
+}
+
+static bool UdpInUse(int port) =>
+    System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties()
+        .GetActiveUdpListeners().Any(e => e.Port == port);
+
+static async Task CheckPortChange()
+{
+    using var fixture = new ReceiverFixture();
+    using var discovery = StartDiscovery(fixture);
+    int oldTcp = fixture.Settings.TransferPort, oldUdp = fixture.Settings.DiscoveryPort;
+    int newTcp = ReceiverFixture.FreeTcpPort(), newUdp = ReceiverFixture.FreeUdpPort();
+    PortSettings.Apply(fixture.Settings, newTcp, newUdp, fixture.Receiver, discovery);
+    await Task.Delay(200);
+    Assert(CanConnect(newTcp) && !CanConnect(oldTcp), "Transfer port change did not take effect.");
+    Assert(UdpInUse(newUdp) && !UdpInUse(oldUdp), "Discovery port change did not take effect.");
+}
+
+static async Task CheckPortChangeFailure()
+{
+    using var fixture = new ReceiverFixture();
+    using var discovery = StartDiscovery(fixture);
+    int oldTcp = fixture.Settings.TransferPort, oldUdp = fixture.Settings.DiscoveryPort;
+    using var blocker = new UdpClient(AddressFamily.InterNetwork) { ExclusiveAddressUse = true };
+    blocker.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
+    int blocked = ((IPEndPoint)blocker.Client.LocalEndPoint!).Port;
+    try
+    {
+        PortSettings.Apply(fixture.Settings, ReceiverFixture.FreeTcpPort(), blocked, fixture.Receiver, discovery);
+        throw new InvalidOperationException("Port in use was accepted.");
+    }
+    catch (SocketException) { }
+    await Task.Delay(200);
+    Assert(fixture.Settings.TransferPort == oldTcp && fixture.Settings.DiscoveryPort == oldUdp, "Old ports were not restored.");
+    Assert(CanConnect(oldTcp) && UdpInUse(oldUdp), "Old listeners were not kept.");
+}
+
+static async Task CheckPortChangeDuringTransfer()
+{
+    using var fixture = new ReceiverFixture();
+    using var client = await Connect(fixture, 1, 4);
+    fixture.Settings.TransferPort = ReceiverFixture.FreeTcpPort();
+    fixture.Receiver.Restart();
+    await SendFile(client.GetStream(), 0, "kept.bin", new byte[4]);
+    await fixture.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    Assert(!fixture.Error.Task.IsCompleted, "Running transfer was cut off.");
+}
+
+static async Task CheckZoneMark()
+{
+    var marked = new List<string>();
+    using (var fixture = new ReceiverFixture(mark: path =>
+    {
+        // Fail as a FAT32 drive would: the transfer must still succeed.
+        if (File.Exists(path) && path.EndsWith(".landrop_tmp")) marked.Add(path);
+        return false;
+    }))
+    {
+        await SendWithApp(fixture, null);
+        await fixture.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert(!fixture.Error.Task.IsCompleted, "Missing mark failed the transfer.");
+    }
+    Assert(marked.Count == 2, "Received files were not marked before being renamed.");
+    Assert(ZoneMarker.Content.Contains("ZoneId=3"), "Wrong zone.");
+    Assert(!ZoneMarker.TryMark(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString(), "missing.txt")),
+        "Failure to mark was not ignored.");
+
+    if (!OperatingSystem.IsWindows())
+    {
+        Console.WriteLine("NOTE Zone.Identifier contents are only checked on Windows.");
+        return;
+    }
+    using var real = new ReceiverFixture();
+    await SendWithApp(real, null);
+    await real.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    string saved = Path.Combine(real.Directory, "b.txt");
+    Assert(File.ReadAllText(ZoneMarker.StreamPath(saved)).Contains("ZoneId=3"), "Received file has no mark.");
+}
+
+static async Task CheckPathTraversal()
+{
+    using var fixture = new ReceiverFixture();
+    string[] names =
+    {
+        "../../escape.txt", "..\\..\\escape.txt", "/etc/escape.txt", "C:\\Windows\\escape.txt",
+        "ok/../../../escape.txt", ".. /escape.txt", "\\\\server\\share\\escape.txt", "..", "CON"
+    };
+    var saved = new List<string>();
+    fixture.Receiver.TransferCompleted += (path, _, success) => { if (success) saved.Add(path); };
+    using var client = await Connect(fixture, names.Length, names.Length);
+    for (int i = 0; i < names.Length; i++)
+        await SendFile(client.GetStream(), i, names[i], new byte[1]);
+    await fixture.Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    string root = Path.GetFullPath(fixture.Directory) + Path.DirectorySeparatorChar;
+    Assert(saved.Count == names.Length &&
+           saved.All(p => Path.GetFullPath(Path.Combine(root, p)).StartsWith(root, StringComparison.Ordinal)),
+        "A received name was saved outside the save folder.");
+    Assert(Directory.EnumerateFiles(fixture.Directory, "*", SearchOption.AllDirectories).Count() == names.Length,
+        "A received file is missing from the save folder.");
+    Assert(!saved.Contains("CON"), "Reserved Windows name was used.");
+}
+
 static void AssertNoPartialFiles(ReceiverFixture fixture) =>
     Assert(!System.IO.Directory.EnumerateFiles(fixture.Directory, "*.landrop_tmp", SearchOption.AllDirectories).Any(),
         "Temporary receive file was not cleaned up.");
 
+sealed class TestClock : TimeProvider
+{
+    public DateTimeOffset Now { get; set; } = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    public override DateTimeOffset GetUtcNow() => Now;
+}
+
 sealed class ReceiverFixture : IDisposable
 {
     public string Directory { get; } = Path.Combine(Path.GetTempPath(), "LanDrop-check-" + Guid.NewGuid());
-    public int Port { get; }
+    public int Port { get; } = FreeTcpPort();
+    public AppSettings Settings { get; }
     public FileReceiver Receiver { get; }
     public TaskCompletionSource Completed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource<string> Error { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public ReceiverFixture(TimeSpan? readTimeout = null)
+    public ReceiverFixture(TimeSpan? readTimeout = null, string? pin = null, TimeProvider? clock = null,
+        Func<string, long?>? freeSpace = null, Func<string, bool>? mark = null)
     {
-        using var reservation = new TcpListener(IPAddress.Loopback, 0);
-        reservation.Start();
-        Port = ((IPEndPoint)reservation.LocalEndpoint).Port;
-        reservation.Stop();
         System.IO.Directory.CreateDirectory(Directory);
-        Receiver = new FileReceiver(new AppSettings { TransferPort = Port, ReceiveSavePath = Directory },
-            NullLogger<FileReceiver>.Instance)
+        Settings = new AppSettings { TransferPort = Port, ReceiveSavePath = Directory, PinCode = pin };
+        Receiver = new FileReceiver(Settings, NullLogger<FileReceiver>.Instance)
         {
-            NetworkReadTimeout = readTimeout ?? TimeSpan.FromSeconds(30)
+            NetworkReadTimeout = readTimeout ?? TimeSpan.FromSeconds(30),
+            SessionDoneTimeout = TimeSpan.FromMilliseconds(500),
+            GetFreeSpace = freeSpace ?? (_ => null),
+            MarkReceivedFile = mark ?? ZoneMarker.TryMark,
+            PinGuard = new PinGuard(clock)
         };
         Receiver.SessionCompleted += () => Completed.TrySetResult();
         Receiver.TransferError += message => Error.TrySetResult(message);
         Receiver.StartListening();
+    }
+
+    public static int FreeTcpPort()
+    {
+        using var reservation = new TcpListener(IPAddress.Loopback, 0);
+        reservation.Start();
+        return ((IPEndPoint)reservation.LocalEndpoint).Port;
+    }
+
+    public static int FreeUdpPort()
+    {
+        using var reservation = new UdpClient(0, AddressFamily.InterNetwork);
+        return ((IPEndPoint)reservation.Client.LocalEndPoint!).Port;
     }
 
     public void Dispose()

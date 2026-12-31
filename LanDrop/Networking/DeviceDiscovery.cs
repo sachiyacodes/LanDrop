@@ -28,7 +28,7 @@ namespace LanDrop.Networking
         private const string MagicHeader      = "LANDROP_BEACON_V1";
 
         // ── Fields ────────────────────────────────────────────────────────────
-        private readonly int              _port;
+        private int                       _port;
         private readonly AppSettings      _settings;
         private readonly ILogger          _logger;
         private UdpClient?                _udp;
@@ -43,7 +43,6 @@ namespace LanDrop.Networking
         public DeviceDiscovery(AppSettings settings, ILogger<DeviceDiscovery> logger)
         {
             _settings = settings;
-            _port     = settings.DiscoveryPort;
             _logger   = logger;
         }
 
@@ -55,17 +54,43 @@ namespace LanDrop.Networking
         /// <summary>Start broadcasting and listening.</summary>
         public void Start()
         {
-            _cts = new CancellationTokenSource();
-            _udp = new UdpClient();
-            _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            _udp.Client.Bind(new IPEndPoint(IPAddress.Any, _port));
-            _udp.EnableBroadcast = true;
+            int port = _settings.DiscoveryPort;
+            var udp  = new UdpClient();
+            try
+            {
+                udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                udp.Client.Bind(new IPEndPoint(IPAddress.Any, port));
+                udp.EnableBroadcast = true;
+            }
+            catch
+            {
+                udp.Dispose();
+                throw;
+            }
 
-            _ = BroadcastLoopAsync(_cts.Token);
-            _ = ListenLoopAsync(_cts.Token);
+            _port = port;
+            _udp  = udp;
+            _cts  = new CancellationTokenSource();
+
+            _ = BroadcastLoopAsync(udp, port, _cts.Token);
+            _ = ListenLoopAsync(udp, _cts.Token);
             _ = CleanupLoopAsync(_cts.Token);
 
             _logger.LogInformation("Discovery started on UDP port {Port}", _port);
+        }
+
+        /// <summary>
+        /// Move to the port in settings. The new port is opened first, so a failure leaves
+        /// discovery running on the old one.
+        /// </summary>
+        public void Restart()
+        {
+            if (_udp != null && _port == _settings.DiscoveryPort) return;
+            var oldCts = _cts;
+            var oldUdp = _udp;
+            Start();
+            oldCts?.Cancel();
+            oldUdp?.Close();
         }
 
         /// <summary>Stop broadcasting and listening.</summary>
@@ -82,15 +107,12 @@ namespace LanDrop.Networking
 
         // ── Loops ─────────────────────────────────────────────────────────────
 
-        private async Task BroadcastLoopAsync(CancellationToken ct)
+        private async Task BroadcastLoopAsync(UdpClient udp, int port, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    var udp = _udp;
-                    if (udp == null) break;
-
                     var beacon = BuildBeacon();
                     var broadcastAddresses = GetBroadcastAddresses();
 
@@ -99,7 +121,7 @@ namespace LanDrop.Networking
                         if (ct.IsCancellationRequested) break;
                         try
                         {
-                            var endpoint = new IPEndPoint(ip, _port);
+                            var endpoint = new IPEndPoint(ip, port);
                             await udp.SendAsync(beacon, beacon.Length, endpoint);
                         }
                         catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -126,15 +148,12 @@ namespace LanDrop.Networking
             }
         }
 
-        private async Task ListenLoopAsync(CancellationToken ct)
+        private async Task ListenLoopAsync(UdpClient udp, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    var udp = _udp;
-                    if (udp == null) break;
-
                     var result = await udp.ReceiveAsync(ct);
                     ProcessBeacon(result.Buffer, result.RemoteEndPoint.Address);
                 }

@@ -332,8 +332,10 @@ namespace LanDrop.Networking
             // Might receive PIN challenge first
             var (msgType, payload) = await stream.ReadFrameAsync(ct);
 
+            bool pinMissing = false;
             if (msgType == MsgType.PinChallenge)
             {
+                pinMissing = string.IsNullOrEmpty(pin);
                 // Send PIN
                 await stream.WriteFrameAsync(MsgType.PinResponse,
                     System.Text.Encoding.UTF8.GetBytes(pin ?? string.Empty), ct);
@@ -345,6 +347,8 @@ namespace LanDrop.Networking
                 throw new InvalidOperationException($"Unexpected message during handshake: 0x{msgType:X2}");
 
             var ack = FrameHelper.FromJson<HelloAckMsg>(payload);
+            if (!ack.Accepted && pinMissing)
+                throw new InvalidOperationException("The other PC asks for a PIN. Enter it in the PIN box and send again.");
             if (!ack.Accepted)
                 throw new InvalidOperationException($"Transfer rejected by receiver: {ack.Reason}");
         }

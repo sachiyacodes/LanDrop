@@ -34,6 +34,13 @@ namespace LanDrop.Networking
     public class FileReceiver : IDisposable
     {
         internal TimeSpan NetworkReadTimeout { get; init; } = TimeSpan.FromSeconds(30);
+        /// <summary>How long to wait, once every promised file is saved, for the sender to say it is done.</summary>
+        internal TimeSpan SessionDoneTimeout { get; init; } = TimeSpan.FromSeconds(2);
+        /// <summary>Free bytes for a folder, or null when unknown (for example a network share).</summary>
+        internal Func<string, long?> GetFreeSpace { get; init; } = ReadFreeSpace;
+        internal Func<string, bool> MarkReceivedFile { get; init; } = ZoneMarker.TryMark;
+        internal PinGuard PinGuard { get; init; } = new();
+
         private const long MaxInboundFileSizeBytes = 512L * 1024 * 1024 * 1024; // 512 GiB hard cap
         private const int MaxInboundChunkPayloadBytes = 64 * 1024 * 1024; // 64 MiB frame payload cap
         private static readonly HashSet<string> ReservedWindowsNames = new(StringComparer.OrdinalIgnoreCase)
@@ -46,6 +53,7 @@ namespace LanDrop.Networking
         private readonly AppSettings _settings;
         private readonly ILogger     _logger;
         private TcpListener?         _listener;
+        private int                  _listeningPort;
         private CancellationTokenSource? _cts;
         private readonly object _sessionLock = new();
         private CancellationTokenSource? _sessionCts;
@@ -72,13 +80,39 @@ namespace LanDrop.Networking
 
         public void StartListening()
         {
-            _cts      = new CancellationTokenSource();
-            _listener = new TcpListener(IPAddress.Any, _settings.TransferPort);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            _listener.Start();
+            int port     = _settings.TransferPort;
+            var listener = new TcpListener(IPAddress.Any, port);
+            try
+            {
+                listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                listener.Start();
+            }
+            catch
+            {
+                listener.Stop();
+                throw;
+            }
 
-            _ = AcceptLoopAsync(_cts.Token);
-            _logger.LogInformation("FileReceiver listening on TCP port {Port}.", _settings.TransferPort);
+            _listeningPort = port;
+            _listener      = listener;
+            _cts           = new CancellationTokenSource();
+
+            _ = AcceptLoopAsync(listener, _cts.Token);
+            _logger.LogInformation("FileReceiver listening on TCP port {Port}.", port);
+        }
+
+        /// <summary>
+        /// Move to the port in settings. The new port is opened first, so a failure leaves the old
+        /// one listening. A transfer already in progress carries on.
+        /// </summary>
+        public void Restart()
+        {
+            if (_listener != null && _listeningPort == _settings.TransferPort) return;
+            var oldCts      = _cts;
+            var oldListener = _listener;
+            StartListening();
+            oldCts?.Cancel();
+            oldListener?.Stop();
         }
 
         public void StopListening()
@@ -140,22 +174,23 @@ namespace LanDrop.Networking
 
         // ── Accept loop ───────────────────────────────────────────────────────
 
-        private async Task AcceptLoopAsync(CancellationToken ct)
+        private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    var client = await _listener!.AcceptTcpClientAsync(ct);
+                    var client = await listener.AcceptTcpClientAsync(ct);
                     CancellationTokenSource sessionCts;
                     lock (_sessionLock)
                     {
-                        if (_sessionCts != null)
+                        if (_sessionCts != null || ct.IsCancellationRequested)
                         {
                             client.Dispose();
                             continue;
                         }
-                        sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        // Not linked to ct: changing the port must not cut off a running transfer.
+                        sessionCts = new CancellationTokenSource();
                         _sessionCts = sessionCts;
                     }
                     _ = RunSessionAsync(client, sessionCts);
@@ -206,6 +241,18 @@ namespace LanDrop.Networking
             string? activeTempPath = null;
             bool transferSessionStarted = false;
             bool sessionCompletedRaised = false;
+            bool failureReported = false;
+            bool allReceived = false;
+            int  filesPromised = 0;
+            int  filesSaved = 0;
+            void ReportFailure(string message)
+            {
+                if (failureReported) return;
+                failureReported = true;
+                TransferError?.Invoke(message);
+            }
+            string IncompleteMessage() =>
+                $"Incomplete transfer: {filesSaved} of {filesPromised} file(s) received.";
             void CompleteSession()
             {
                 if (sessionCompletedRaised) return;
@@ -230,9 +277,25 @@ namespace LanDrop.Networking
                     _logger.LogInformation("Hello from {Name}, {N} file(s), {Bytes} bytes.",
                         hello.SenderName, hello.FileCount, hello.TotalBytes);
 
+                    if (hello.FileCount < 0 || hello.TotalBytes < 0)
+                    {
+                        await stream.WriteJsonFrameAsync(MsgType.HelloAck,
+                            new HelloAckMsg(false, "Invalid file count or size.", string.Empty), ct);
+                        return;
+                    }
+
                     // PIN check
                     if (!string.IsNullOrEmpty(_settings.PinCode))
                     {
+                        if (PinGuard.IsLockedOut(remote))
+                        {
+                            _logger.LogWarning("Refused {Remote}: too many wrong PINs.", remote);
+                            await stream.WriteJsonFrameAsync(MsgType.HelloAck, new HelloAckMsg(false,
+                                $"Too many wrong PINs. Try again in {PinGuard.LockoutPeriod.TotalMinutes:0} minutes.",
+                                string.Empty), ct);
+                            return;
+                        }
+
                         await stream.WriteJsonFrameAsync(MsgType.PinChallenge,
                             new { required = true }, ct);
 
@@ -242,13 +305,16 @@ namespace LanDrop.Networking
                             await SendError(stream, "PIN_REQUIRED", "PIN response expected.", ct);
                             return;
                         }
-                        var receivedPin = Encoding.UTF8.GetString(pinPayload);
-                        if (receivedPin != _settings.PinCode)
+                        if (!PinGuard.Matches(_settings.PinCode, pinPayload))
                         {
+                            // An empty reply means the sender had no PIN to give, not a wrong guess.
+                            if (pinPayload.Length > 0)
+                                PinGuard.RecordWrong(remote);
                             await stream.WriteJsonFrameAsync(MsgType.HelloAck,
                                 new HelloAckMsg(false, "Incorrect PIN.", string.Empty), ct);
                             return;
                         }
+                        PinGuard.RecordCorrect(remote);
                     }
 
                     // Ask UI to accept/reject
@@ -267,6 +333,17 @@ namespace LanDrop.Networking
                         return;
                     }
 
+                    Directory.CreateDirectory(args.SaveDirectory);
+                    if (GetFreeSpace(args.SaveDirectory) is long free && free < hello.TotalBytes)
+                    {
+                        string spaceError = NotEnoughSpaceMessage(hello.TotalBytes, free);
+                        await stream.WriteJsonFrameAsync(MsgType.HelloAck,
+                            new HelloAckMsg(false, spaceError, string.Empty), ct);
+                        ReportFailure(spaceError);
+                        return;
+                    }
+
+                    filesPromised = hello.FileCount;
                     await stream.WriteJsonFrameAsync(MsgType.HelloAck,
                         new HelloAckMsg(true, string.Empty, args.SaveDirectory), ct);
                     transferSessionStarted = true;
@@ -289,7 +366,7 @@ namespace LanDrop.Networking
                             if (hdrType == MsgType.Cancel)
                             {
                                 _logger.LogWarning("Transfer cancelled by sender.");
-                                TransferError?.Invoke("Cancelled by sender.");
+                                ReportFailure("Cancelled by sender.");
                                 return;
                             }
                             if (hdrType != MsgType.FileHeader)
@@ -307,6 +384,21 @@ namespace LanDrop.Networking
                                 string sizeError = $"Rejected file '{fileHeader.RelativePath}': invalid size {fileHeader.SizeBytes} bytes.";
                                 await SendError(stream, "INVALID_FILE_SIZE", sizeError, ct);
                                 throw new InvalidDataException(sizeError);
+                            }
+
+                            // The user accepted a total size. Hold the sender to it.
+                            if (fileHeader.SizeBytes > totalBytes - received)
+                            {
+                                string offerError = $"Rejected file '{fileHeader.RelativePath}': the sender tried to send more data than you accepted.";
+                                await SendError(stream, "EXCEEDS_ACCEPTED_SIZE", offerError, ct);
+                                throw new InvalidDataException(offerError);
+                            }
+
+                            if (GetFreeSpace(args.SaveDirectory) is long freeNow && freeNow < fileHeader.SizeBytes)
+                            {
+                                string diskError = NotEnoughSpaceMessage(fileHeader.SizeBytes, freeNow);
+                                await SendError(stream, "DISK_FULL", diskError, ct);
+                                throw new IOException(diskError);
                             }
 
                             // Prepare destination path — sanitise relative path
@@ -354,7 +446,7 @@ namespace LanDrop.Networking
                                         if (chunkType == MsgType.Cancel)
                                         {
                                             _logger.LogWarning("Transfer cancelled by sender.");
-                                            TransferError?.Invoke("Cancelled by sender.");
+                                            ReportFailure("Cancelled by sender.");
                                             cancelled = true;
                                             break;
                                         }
@@ -372,7 +464,7 @@ namespace LanDrop.Networking
                                             await stream.WriteJsonFrameAsync(MsgType.ChecksumAck,
                                                 new ChecksumAckMsg(i, false, hasher.GetHashHex()), ct);
 
-                                            TransferCompleted?.Invoke(fileHeader.RelativePath, fileHeader.SizeBytes, false);
+                                            ReportFailure(IncompleteMessage());
                                             cancelled = true;
                                             break;
                                         }
@@ -480,7 +572,7 @@ namespace LanDrop.Networking
                                 if (doneType == MsgType.Cancel)
                                 {
                                     _logger.LogWarning("Transfer cancelled by sender.");
-                                    TransferError?.Invoke("Cancelled by sender.");
+                                    ReportFailure("Cancelled by sender.");
                                     return;
                                 }
                                 if (doneType != MsgType.FileDone)
@@ -495,10 +587,15 @@ namespace LanDrop.Networking
 
                                 if (hashMatch)
                                 {
+                                    // Mark before the rename, so the file never appears without the mark
+                                    if (!MarkReceivedFile(tempPath))
+                                        _logger.LogDebug("Could not mark {Path} as coming from another computer.", tempPath);
+
                                     // Rename temp → final
                                     destPath = MoveToAvailablePath(tempPath, destPath);
                                     activeTempPath = null;
                                     success = true;
+                                    filesSaved++;
                                     _logger.LogInformation("File saved: {Path} (checksum OK).", destPath);
                                 }
                                 else
@@ -513,6 +610,7 @@ namespace LanDrop.Networking
                                 await stream.WriteJsonFrameAsync(MsgType.ChecksumAck,
                                     new ChecksumAckMsg(i, hashMatch, actualHash), ct);
 
+                                if (!success) failureReported = true;
                                 TransferCompleted?.Invoke(success ? Path.GetRelativePath(args.SaveDirectory, destPath) :
                                     fileHeader.RelativePath, fileHeader.SizeBytes, success);
                             }
@@ -531,19 +629,45 @@ namespace LanDrop.Networking
                         System.Buffers.ArrayPool<byte>.Shared.Return(chunkBuf);
                     }
 
-                    _logger.LogInformation("Session complete from {Remote}.", remote);
+                    if (filesSaved == filesPromised && received == totalBytes)
+                    {
+                        if (await SenderHasMoreAsync(stream, ct))
+                        {
+                            const string countError = "The sender tried to send more files than you accepted. The extra files were not saved.";
+                            await SendError(stream, "EXCEEDS_ACCEPTED_COUNT", countError, ct);
+                            ReportFailure(countError);
+                            return;
+                        }
+                        allReceived = true;
+                        _logger.LogInformation("Session complete from {Remote}.", remote);
+                    }
+                    else
+                    {
+                        string incomplete = filesSaved == filesPromised
+                            ? $"Incomplete transfer: {received} of {totalBytes} bytes received."
+                            : IncompleteMessage();
+                        _logger.LogWarning("{Message}", incomplete);
+                        ReportFailure(incomplete);
+                    }
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Error handling client {Remote}.", remote);
-                    TransferError?.Invoke(ex.Message);
+                    ReportFailure(ex is EndOfStreamException && transferSessionStarted
+                        ? IncompleteMessage() + " The connection was closed."
+                        : ex.Message);
                     try { await SendError(stream, "INTERNAL_ERROR", ex.Message, ct); } catch { }
                 }
                 finally
                 {
                     if (transferSessionStarted)
+                    {
+                        // Any early exit that did not explain itself is still not a success.
+                        if (!allReceived && !ct.IsCancellationRequested)
+                            ReportFailure(IncompleteMessage());
                         CompleteSession();
+                    }
 
                     if (activeTempPath != null && File.Exists(activeTempPath))
                     {
@@ -555,6 +679,35 @@ namespace LanDrop.Networking
         }
 
         // ── Helpers ───────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// After the last promised file, returns true if the sender starts another one. Silence, a
+        /// closed connection or SessionDone all mean it has finished.
+        /// </summary>
+        private async Task<bool> SenderHasMoreAsync(Stream stream, CancellationToken ct)
+        {
+            try
+            {
+                var (type, _) = await stream.ReadHeaderAsync(ct, SessionDoneTimeout);
+                return type is MsgType.FileHeader or MsgType.DataChunk or MsgType.CompressedChunk;
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or InvalidDataException)
+            {
+                return false;
+            }
+        }
+
+        private static long? ReadFreeSpace(string directory)
+        {
+            try { return new DriveInfo(Path.GetFullPath(directory)).AvailableFreeSpace; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                return null;
+            }
+        }
+
+        private static string NotEnoughSpaceMessage(long needed, long free) =>
+            $"Not enough free disk space: {needed / 1048576.0:N1} MB needed, {free / 1048576.0:N1} MB free.";
 
         private static string MoveToAvailablePath(string tempPath, string destination)
         {
