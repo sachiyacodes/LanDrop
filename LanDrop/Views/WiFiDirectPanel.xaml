@@ -25,7 +25,7 @@
                        FontSize="18" FontWeight="Bold"
                        Foreground="{DynamicResource TextPrimaryBrush}"
                        HorizontalAlignment="Center"/>
-            <TextBlock Text="Create a direct Wi-Fi 6 hotspot to transfer files without a router or internet"
+            <TextBlock Text="Create a Wi-Fi hotspot to transfer files without a router or internet"
                        FontFamily="{DynamicResource BodyFont}"
                        FontSize="12"
                        Foreground="{DynamicResource TextSecondaryBrush}"
@@ -218,9 +218,9 @@
                                    Foreground="{DynamicResource PrimaryBrush}"
                                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
-                    <TextBlock Text="Instant Transfer" FontSize="11" FontWeight="SemiBold"
+                    <TextBlock Text="Send" FontSize="11" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextPrimaryBrush}"/>
-                    <TextBlock Text="Send at maximum hardware speeds"
+                    <TextBlock Text="Send files over the hotspot"
                                FontSize="10" Foreground="{DynamicResource TextMutedBrush}"
                                TextWrapping="Wrap" Margin="0,2,0,0"/>
                 </StackPanel>
