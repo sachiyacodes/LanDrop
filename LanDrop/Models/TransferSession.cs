@@ -35,7 +35,7 @@ namespace LanDrop.Models
         /// <summary>Size in bytes.</summary>
         public long SizeBytes { get; set; }
 
-        /// <summary>SHA-256 hex digest of the complete file, computed on the sender.</summary>
+        /// <summary>64-bit checksum (hex) of the complete file, computed on the sender. Not SHA-256, despite the name.</summary>
         public string? Sha256Hash { get; set; }
 
         /// <summary>Bytes already sent/received for this file.</summary>
