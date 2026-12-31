@@ -1,22 +1,27 @@
-# 2.0.1-rc.1 release verification
+# 2.1.0-rc.1 release verification
 
-## Scope and compatibility
+## What changed since 2.0.1-rc.1
 
-This release changes the target runtime from .NET 8 to .NET 10 LTS. App and regression projects, CI, displayed version, assembly metadata, and source instructions move together. No transfer protocol, settings schema, history schema, or networking implementation changes. Existing settings and received files remain in place. Older peers retain the same protocol; mixed-version physical-peer testing remains pending.
+- A sender cannot send more data or files than the receiver accepted, and free disk space is checked first.
+- Both sides have a PIN box. Five wrong PINs block that address for five minutes. In older versions the app never sent a PIN.
+- Sending uses the other PC's advertised port, and a new port works without a restart.
+- Missing files are reported as an incomplete transfer, not a success.
+- Received files get the Windows "from another computer" mark.
+- Settings warns that automatic accept lets anyone on the network save files.
 
-Microsoft ended .NET 8 support on November 10, 2026. See the [official support policy](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core). Use current serviced .NET 10 patches; self-contained downloads must be rebuilt when runtime security fixes ship.
+The transfer protocol is compatible with 2.0.1-rc.1, but transfers between different versions have not been tested on separate PCs. Existing settings and received files stay in place.
 
-## Release gates
+## What was checked
 
-- Build application and run all loopback regression checks on .NET 10.
-- Check direct and transitive NuGet dependencies for known vulnerabilities.
-- Publish self-contained Windows x64 output from the exact released commit.
-- Include the app license, dependency/runtime notices, source commit, runtime version, and SHA-256 checksum.
-- Verify native startup and shutdown of the packaged executable.
-- Wait for successful Windows CI at the exact released commit.
+- Windows build and all automated checks, including path traversal and oversized transfers, on GitHub Actions.
+- By hand on one Windows PC sending to itself: transfer, PIN and changing the port.
 
-The release remains a prerelease because two physical PCs, WiFi Direct hardware, and mixed-version peer tests are unavailable. Throughput and multi-gigabyte hardware benchmarks are not claimed. No signing identity is configured; the executable is unsigned. A checksum verifies downloaded bytes, not publisher identity. Use trusted peers on trusted networks; traffic remains plaintext.
+## Not checked
+
+Two separate PCs, losing the connection between them, the hotspot, mixed versions on separate PCs, and speed claims. This is why it is a prerelease.
+
+The executable is unsigned. A checksum verifies the downloaded bytes, not who published them. Files and the PIN travel as plain text, so use LanDrop only with people and networks you trust.
 
 ## Rollback
 
-Keep v2.0.0 and its assets intact. Revert this maintenance commit to restore the previous source target; do not silently move release tags or replace old assets. Settings and user files need no migration. Prefer rebuilding the previous protocol implementation on a supported runtime rather than distributing an unsupported .NET 8 build.
+Earlier releases and their files stay available and unchanged. Settings and received files need no migration.

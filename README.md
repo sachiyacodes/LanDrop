@@ -6,13 +6,13 @@ It runs on 64-bit Windows 10 and 11 only. There is no Mac or Linux version.
 
 ## Quick start
 
-1. Download `LanDrop-2.0.1-rc.1-win-x64.zip` and its SHA-256 checksum from [Releases](https://github.com/sachiyacodes/LanDrop/releases).
+1. Download `LanDrop-2.1.0-rc.1-win-x64.zip` and its SHA-256 checksum from [Releases](https://github.com/sachiyacodes/LanDrop/releases).
 2. Verify the checksum, extract the ZIP and run `LanDrop.exe` on both PCs. You do not need to install .NET. The program is unsigned, so Windows may warn about an unknown publisher.
 3. When Windows Firewall asks, allow LanDrop on **private networks** (see below).
 4. Connect both PCs to the same network. On the sending PC, drop in files, pick the other PC under **Nearby devices** (or type its IP address) and click **Send Files**.
 5. On the receiving PC, click **Accept Transfer**. Files go to `Downloads\LanDrop` unless you change the folder in Settings.
 
-**The download is older than this source code.** The v2.0.1-rc.1 download does not have the PIN boxes, the accepted-size check, incomplete-transfer reports, port changes without a restart, or the "from another computer" mark described below. To get those now, [build from source](#build-from-source). It is still a prerelease: transfers between two physical PCs and the hotspot have not been fully tested.
+**This is a prerelease.** Sending, receiving, the PIN and changing the port were tried on one Windows PC sending to itself. Transfers between two separate PCs and the hotspot have not been fully tested. Versions 2.0.1-rc.1 and older do not have the PIN boxes, the accepted-size check or the other protections described below, so update both PCs.
 
 ## If Windows Firewall asks, or the other PC does not appear
 
