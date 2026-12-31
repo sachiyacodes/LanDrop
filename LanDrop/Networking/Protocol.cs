@@ -34,7 +34,7 @@ namespace LanDrop.Networking
         public const byte SessionDone  = 0x34;   // sender signals all files done
 
         // ── Verification ─────────────────────────────────────────────────────
-        public const byte ChecksumReq  = 0x40;   // sender: "here is my SHA-256"
+        public const byte ChecksumReq  = 0x40;   // reserved, not sent: 64-bit checksum request
         public const byte ChecksumAck  = 0x41;   // receiver: "match / mismatch"
 
         // ── Errors ───────────────────────────────────────────────────────────
@@ -60,7 +60,11 @@ namespace LanDrop.Networking
         string SavePath      // informational; actual save path decided by receiver
     );
 
-    /// <summary>Sent immediately before each file's data chunks.</summary>
+    /// <summary>
+    /// Sent immediately before each file's data chunks.
+    /// <c>Sha256Hash</c> is a legacy wire name kept for compatibility. Senders leave it empty;
+    /// the 64-bit checksum (not SHA-256) travels in <see cref="FileDoneMsg"/>.
+    /// </summary>
     public record FileHeaderMsg(
         int    FileIndex,
         string RelativePath,

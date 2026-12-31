@@ -609,6 +609,13 @@
                                    Margin="2,0,0,6"/>
                         <TextBox Style="{StaticResource FlatBox}"
                                  Text="{Binding ManualIpInput, UpdateSourceTrigger=PropertyChanged}"/>
+                        <TextBlock Text="PIN (IF THE OTHER PC ASKS)"
+                                   FontFamily="{DynamicResource BodyFont}"
+                                   FontSize="10" FontWeight="Bold"
+                                   Foreground="{DynamicResource TextMutedBrush}"
+                                   Margin="2,10,0,6"/>
+                        <TextBox Style="{StaticResource FlatBox}" MaxLength="32"
+                                 Text="{Binding PinInput, UpdateSourceTrigger=PropertyChanged}"/>
                     </StackPanel>
                 </Grid>
 

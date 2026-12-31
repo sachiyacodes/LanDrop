@@ -3,6 +3,7 @@ using System.IO;
 using System.Windows;
 using LanDrop.Helpers;
 using LanDrop.Models;
+using LanDrop.Networking;
 
 namespace LanDrop.Views
 {
@@ -18,6 +19,7 @@ namespace LanDrop.Views
             TransferPortBox.Text  = _settings.TransferPort.ToString();
             DiscoveryPortBox.Text = _settings.DiscoveryPort.ToString();
             SavePathBox.Text      = _settings.ReceiveSavePath;
+            PinBox.Text           = _settings.PinCode ?? string.Empty;
             AutoAcceptBox.IsChecked = _settings.AutoAccept;
 
             Loaded += (_, _) =>
@@ -47,19 +49,23 @@ namespace LanDrop.Views
 
         private void Save_Click(object sender, RoutedEventArgs e)
         {
-            if (int.TryParse(TransferPortBox.Text.Trim(), out int tp) && tp is >= 1024 and <= 65535)
-                _settings.TransferPort = tp;
-            else
+            // Check everything first, so an invalid field changes nothing
+            if (!int.TryParse(TransferPortBox.Text.Trim(), out int tp) || tp is < 1024 or > 65535)
             {
                 MessageBox.Show("Transfer Port must be a valid port number between 1024 and 65535.", "Invalid Port", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
-            if (int.TryParse(DiscoveryPortBox.Text.Trim(), out int dp) && dp is >= 1024 and <= 65535)
-                _settings.DiscoveryPort = dp;
-            else
+            if (!int.TryParse(DiscoveryPortBox.Text.Trim(), out int dp) || dp is < 1024 or > 65535)
             {
                 MessageBox.Show("Discovery Port must be a valid port number between 1024 and 65535.", "Invalid Port", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string pin = PinBox.Text.Trim();
+            if (pin.Length is > 0 and < 4)
+            {
+                MessageBox.Show("Use a PIN of at least 4 characters, or leave it empty for no PIN.", "Invalid PIN", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -69,7 +75,6 @@ namespace LanDrop.Views
                 try
                 {
                     Directory.CreateDirectory(savePath);
-                    _settings.ReceiveSavePath = savePath;
                 }
                 catch (Exception ex)
                 {
@@ -78,6 +83,19 @@ namespace LanDrop.Views
                 }
             }
 
+            try
+            {
+                PortSettings.Apply(_settings, tp, dp, App.Receiver, App.Discovery);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Could not open the new port, so the old ports are still in use: {ex.Message}", "Port Unavailable", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(savePath))
+                _settings.ReceiveSavePath = savePath;
+            _settings.PinCode    = pin.Length > 0 ? pin : null;
             _settings.AutoAccept = AutoAcceptBox.IsChecked == true;
             App.SettingsSvc.Save(_settings);
             DialogResult = true;

@@ -70,11 +70,17 @@ namespace LanDrop.ViewModels
 
         [ObservableProperty] private DeviceInfo? _selectedDevice;
         [ObservableProperty] private string       _manualIpInput   = string.Empty;
+        [ObservableProperty] private string       _pinInput        = string.Empty;
+        private DeviceInfo? _pinDevice;
 
         partial void OnSelectedDeviceChanged(DeviceInfo? value)
         {
             if (value != null)
             {
+                // Do not offer one device's PIN to another
+                if (_pinDevice != null && !_pinDevice.Address.Equals(value.Address))
+                    PinInput = string.Empty;
+                _pinDevice = value;
                 ManualIpInput = value.Address.ToString();
             }
         }
@@ -180,6 +186,8 @@ namespace LanDrop.ViewModels
             if (win.ShowDialog() == true)
             {
                 NotifySettingsChanged();
+                if (TransferState == TransferState.Idle)
+                    StatusMessage = $"Listening on port {_settings.TransferPort}";
             }
         }
         [RelayCommand] private void SwitchToSend() => ActiveTab = 0;
@@ -237,6 +245,9 @@ namespace LanDrop.ViewModels
                 return;
             }
 
+            int targetPort = PortSettings.TargetPort(SelectedDevice, _settings);
+            string? pin    = string.IsNullOrWhiteSpace(PinInput) ? null : PinInput.Trim();
+
             var files = QueuedFiles.ToList();
             _transferCts?.Dispose();
             _transferCts = new CancellationTokenSource();
@@ -254,7 +265,7 @@ namespace LanDrop.ViewModels
 
             try
             {
-                await _sender.SendAsync(targetIp, _settings.TransferPort, files, null,
+                await _sender.SendAsync(targetIp, targetPort, files, pin,
                     p => Application.Current?.Dispatcher?.Invoke(() =>
                     {
                         TransferredBytes  = p.TransferredBytes;
