@@ -42,7 +42,7 @@ try {
         target = 'win-x64'
         selfContained = $true
         signed = $false
-        hardwareTests = 'Two-PC transfer and WiFi Direct checks pending; prerelease only.'
+        hardwareTests = 'One PC sending to itself: passed. Two-PC transfer and hotspot checks pending; prerelease only.'
     }
     $provenance | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $payload 'provenance.json') -Encoding utf8
     $archive = Join-Path $output "$name.zip"
